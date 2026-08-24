@@ -1,0 +1,61 @@
+/* "Autoridade Discreta" — quiet, expensive-looking, serious safety product.
+   Same graphite + cyan palette as before, but the accent is now used
+   rarely (primary action, active nav row, live indicator, focus ring)
+   instead of sprinkled across badges. Geist Sans/Mono self-hosted below —
+   zero external font request. */
+
+@font-face {
+  font-family: "Geist";
+  src: url("/fonts/Geist-Variable.woff2") format("woff2-variations");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("/fonts/GeistMono-Variable.woff2") format("woff2-variations");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --bg: #0a0d12;
+  --surface: #12161d;
+  --surface-2: #171c25;
+  --surface-3: #1c222c;
+  /* Semi-transparent, not solid hex — solid borders over near-black fill
+     flattened everything. --border-strong already doubles as the hover/
+     emphasis value everywhere (button:hover, .nav-row focus, etc.), so
+     bumping both tokens is enough to apply "rest .06 / hover .10" globally
+     without touching every rule that references them. */
+  --border: rgba(255, 255, 255, .06);
+  --border-strong: rgba(255, 255, 255, .10);
+  --text: #e8ecf3;
+  --muted: #8b95a8;
+  --muted-2: #626d80;
+
+  --accent: #2fd4e6;
+  --accent-ink: #04181c;
+  --accent-dim: rgba(47, 212, 230, .12);
+  --accent-soft-border: rgba(47, 212, 230, .35);
+
+  --danger: #ef4444;
+  --warning: #f59e0b;
+  --ok: #22c55e;
+  --info: #38bdf8;
+
+  --radius: 14px;
+  --radius-sm: 10px;
+  --radius-pill: 999px;
+
+  --font: "Geist", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  /* Soft, diffuse elevation — never a hard drop shadow, never glass. */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, .3);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, .28), 0 1px 2px rgba(0, 0, 0, .3);
+  --shadow-lg: 0 20px 48px rgba(0, 0, 0, .38), 0 2px 6px rgba(0, 0, 0, .3);
+
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+}

@@ -1,0 +1,653 @@
+import { create } from "zustand";
+import { devtools } from "zustand/middleware";
+import { socket } from "../socket/client";
+import { playAlertChime, playAllClearChime } from "../audio/chime";
+import type { ServerEventName, ServerEvents } from "../socket/events";
+import {
+  getFeatures,
+  getOverlay,
+  getRiskArea,
+  getRiskScore,
+  getRiskTrend,
+  getSettings,
+  getStatus,
+  listAlerts,
+  listCameras,
+  listEvents,
+  markFalsePositive as apiMarkFalsePositive,
+  patchFeatures as apiPatchFeatures,
+  patchOverlay as apiPatchOverlay,
+  patchRiskArea as apiPatchRiskArea,
+  patchSettings as apiPatchSettings,
+  startMonitor,
+  stopMonitor,
+  updateCamera as apiUpdateCamera,
+} from "../api/endpoints";
+import type {
+  Alert,
+  CameraFeatureSet,
+  CameraRecord,
+  ComplianceState,
+  Detection,
+  FalsePositiveAuditItem,
+  FeatureFlag,
+  ModelDiagnostics,
+  OverlayOptions,
+  PoseResult,
+  RiskAreaState,
+  RiskScore,
+  RiskTrendResponse,
+  RuntimeSettings,
+  TimelineEvent,
+} from "../api/types";
+import { MOCK_AUDIT_QUEUE } from "./mockCameras";
+
+export type ViewMode = "operator" | "technical" | "supervisor";
+
+// Tela dentro do "espaço multi-câmera". Independente de `mode`: o mesmo
+// `mode` pode passear entre grid/foco (Técnico/Supervisor), e Operador fica
+// travado em "kiosk" (ver setMode e setScreenForMode abaixo).
+export type CameraScreen = "grid" | "focus" | "kiosk" | "overview";
+
+// Acesso por papel — hoje é só UI (sem login real ainda, ver conversa no
+// chat), mas centralizado aqui pra não espalhar `mode === "operator"` por
+// componente. Quando o login real chegar, isso troca de fonte (derivado de
+// sessão), não de forma.
+export interface RoleAccess {
+  seeAllCameras: boolean;
+  canConfigure: boolean;
+  hasOverview: boolean;
+}
+export const ROLE_ACCESS: Record<ViewMode, RoleAccess> = {
+  operator: { seeAllCameras: false, canConfigure: false, hasOverview: false },
+  technical: { seeAllCameras: true, canConfigure: true, hasOverview: false },
+  supervisor: { seeAllCameras: true, canConfigure: true, hasOverview: true },
+};
+
+interface DashboardState {
+  // connection
+  connected: boolean;
+  mode: ViewMode;
+
+  // audio: sons são poucos e opt-out — persistido por perfil (Fase 4: cada
+  // perfil lembra sua própria preferência; `muted` é o valor "ao vivo" do
+  // perfil atual, derivado de mutedByProfile a cada troca de mode).
+  muted: boolean;
+  mutedByProfile: Record<ViewMode, boolean>;
+  toggleMuted: () => void;
+
+  // Aba ativa por perfil — em memória, não persiste (ver App.tsx e o
+  // comentário da Fase 1 sobre não resetar ao alternar perfil e voltar).
+  // Vive no store, não em useState local, porque o cmdk (jumpTo) também
+  // precisa poder setar a aba antes de rolar até o painel.
+  activeTabByMode: Record<ViewMode, string>;
+  setActiveTab: (mode: ViewMode, tabKey: string) => void;
+
+  // command palette: estado simples de UI, mesmo padrão do riskEditorActive
+  // abaixo — não é dado de servidor, só precisa ser lido por 2 componentes
+  // que não têm relação de pai/filho (Topbar e CommandPalette).
+  commandPaletteOpen: boolean;
+  setCommandPaletteOpen: (open: boolean) => void;
+
+  // true até bootstrap() resolver — cards mostram skeleton em vez de piscar
+  // vazio->populado nos primeiros segundos antes do WS conectar.
+  bootstrapping: boolean;
+
+  // Timestamp da última transição real "havia alerta ativo -> zero alertas"
+  // (não o boot inicial). AlertPanel observa isso pra disparar o pulso de
+  // cor sem duplicar a lógica de transição que já existe pro chime de áudio.
+  allClearAt: number | null;
+
+  // monitor
+  running: boolean;
+  frameCounter: number;
+  lastError: string | null;
+
+  // domain slices, each owned by exactly one socket event / REST call
+  features: FeatureFlag[];
+  overlay: OverlayOptions | null;
+  settings: RuntimeSettings | null;
+  riskArea: RiskAreaState | null;
+  riskScore: RiskScore | null;
+  riskTrend: RiskTrendResponse | null;
+  model: ModelDiagnostics | null;
+  compliance: ComplianceState | null;
+  activeAlerts: Alert[];
+  // Set only by the alert_created socket event (never alert_updated) — lets
+  // AlertPanel highlight the one row that's genuinely new, not a re-confirm.
+  lastAlertCreatedId: number | null;
+  alertHistory: Alert[];
+  timeline: TimelineEvent[];
+  message: { text: string; tone: "ok" | "warning" | "error" } | null;
+  lastAnalysisAt: number | null;
+  wsFrameCounter: number;
+  fps: number;
+  lastDetections: Detection[];
+  lastPose: PoseResult | null;
+
+  // Local-only UI state for the risk-area canvas editor (not server state —
+  // riskArea above holds the saved polygon; this is the in-progress draft).
+  riskEditorActive: boolean;
+  riskEditorPoints: { x: number; y: number }[];
+  toggleRiskEditor: () => void;
+  clearRiskEditorPoints: () => void;
+  addRiskEditorPoint: (point: { x: number; y: number }) => void;
+  resetRiskEditorFromServer: () => void;
+
+  // actions
+  setMode: (mode: ViewMode) => void;
+  showMessage: (text: string, tone?: "ok" | "warning" | "error") => void;
+  hideMessage: () => void;
+  bootstrap: () => Promise<void>;
+  start: () => Promise<void>;
+  stop: () => Promise<void>;
+  updateFeatures: (updates: Record<string, boolean>) => Promise<void>;
+  updateOverlay: (updates: Partial<OverlayOptions>) => Promise<void>;
+  updateSettings: (updates: Partial<RuntimeSettings>) => Promise<void>;
+  updateRiskArea: (payload: { name?: string; polygon: { x: number; y: number }[] }) => Promise<void>;
+  markFalsePositive: (alertId: number, reason?: string) => Promise<void>;
+
+  // ---- multi-câmera REAL (Fase A, Passo 6 — ver app/api/cameras.py) -------
+  // `screen` decide qual tela do "espaço multi-câmera" aparece; é ortogonal
+  // a `mode`, mas setMode força screen="kiosk" pro Operador (trava de
+  // navegação: ele nunca deveria conseguir cair no grid/foco de propósito).
+  // Sem seed automático no backend — cameras começa vazio até loadCameras()
+  // resolver, e continua vazio até o usuário cadastrar a primeira.
+  cameras: CameraRecord[];
+  camerasLoading: boolean;
+  camId: number | null;
+  screen: CameraScreen;
+  // Câmera "do setor" do Operador — simulado por enquanto (seletor na UI).
+  // Vira sessão/login mais adiante; é por isso que fica separado de `camId`
+  // (que é só "qual câmera está sendo exibida agora"). null enquanto não
+  // existe nenhuma câmera cadastrada.
+  operatorCam: number | null;
+  auditQueue: FalsePositiveAuditItem[];
+  loadCameras: () => Promise<void>;
+  setScreen: (screen: CameraScreen) => void;
+  setCamId: (camId: number) => void;
+  setOperatorCam: (camId: number) => void;
+  toggleCameraFeature: (camId: number, key: keyof CameraFeatureSet) => void;
+  reportFalsePositive: (camId: number, label: string) => void;
+  resolveAudit: (id: number, status: "confirmed" | "rejected") => void;
+}
+
+const MAX_TIMELINE = 90;
+const MAX_HISTORY = 80;
+// Matches the original app.js's state.fpsSamples: 20-sample moving average,
+// not an instantaneous delta (too noisy for diagnostic use in Técnico mode).
+// Module-level, not store state — it's a rolling accumulator, not something
+// any component reads directly (only the derived `fps` average is exposed).
+const FPS_SAMPLE_WINDOW = 20;
+const fpsSamples: number[] = [];
+const MUTED_STORAGE_KEY = "visionepi-muted"; // legado (pré-Fase 4): boolean único, só lido pra migração
+const MUTED_BY_PROFILE_STORAGE_KEY = "visionepi-muted-by-profile";
+const MODE_STORAGE_KEY = "visionepi-mode";
+const SEVERITIES_WITH_CHIME = new Set(["critical", "high"]);
+// Supervisor nasce mudo (perfil de apresentação/gestão, som de alerta
+// atrapalha reunião); Operador/Técnico mantêm o padrão de sempre (som ligado).
+const DEFAULT_MUTED_BY_PROFILE: Record<ViewMode, boolean> = { operator: false, technical: false, supervisor: true };
+const DEFAULT_ACTIVE_TAB_BY_MODE: Record<ViewMode, string> = { operator: "risk", technical: "checklist", supervisor: "trend" };
+
+function readStoredMutedByProfile(): Record<ViewMode, boolean> {
+  try {
+    const stored = localStorage.getItem(MUTED_BY_PROFILE_STORAGE_KEY);
+    if (stored) return { ...DEFAULT_MUTED_BY_PROFILE, ...JSON.parse(stored) };
+    // Migração: quem já tinha a chave antiga (boolean único) não perde a
+    // preferência na primeira carga pós-Fase 4 — vira o default de
+    // operator/technical. Supervisor não existia antes, então nasce mudo
+    // pelo default acima, não pelo valor legado.
+    const legacy = localStorage.getItem(MUTED_STORAGE_KEY);
+    if (legacy !== null) {
+      const legacyMuted = legacy === "1";
+      return { ...DEFAULT_MUTED_BY_PROFILE, operator: legacyMuted, technical: legacyMuted };
+    }
+    return DEFAULT_MUTED_BY_PROFILE;
+  } catch {
+    return DEFAULT_MUTED_BY_PROFILE;
+  }
+}
+
+function persistMutedByProfile(map: Record<ViewMode, boolean>) {
+  try {
+    localStorage.setItem(MUTED_BY_PROFILE_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // localStorage indisponível (modo privado etc.) — só não persiste
+  }
+}
+
+// Modo persiste (é um perfil de tela, não um estado transiente). A aba ativa
+// dentro de cada modo NÃO persiste — fica em memória (ver activeTabByMode
+// acima), só pra não resetar ao alternar de perfil e voltar.
+function readStoredMode(): ViewMode {
+  try {
+    const stored = localStorage.getItem(MODE_STORAGE_KEY);
+    return stored === "technical" || stored === "supervisor" ? stored : "operator";
+  } catch {
+    return "operator";
+  }
+}
+
+export const useDashboardStore = create<DashboardState>()(
+  devtools(
+    (set) => ({
+      connected: socket.connected,
+      mode: readStoredMode(),
+
+      mutedByProfile: readStoredMutedByProfile(),
+      muted: readStoredMutedByProfile()[readStoredMode()],
+      toggleMuted: () =>
+        set(
+          (state) => {
+            const next = !state.muted;
+            const nextByProfile = { ...state.mutedByProfile, [state.mode]: next };
+            persistMutedByProfile(nextByProfile);
+            return { muted: next, mutedByProfile: nextByProfile };
+          },
+          false,
+          "toggleMuted",
+        ),
+
+      activeTabByMode: { ...DEFAULT_ACTIVE_TAB_BY_MODE },
+      setActiveTab: (mode, tabKey) =>
+        set((state) => ({ activeTabByMode: { ...state.activeTabByMode, [mode]: tabKey } }), false, "setActiveTab"),
+
+      commandPaletteOpen: false,
+      setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }, false, "setCommandPaletteOpen"),
+
+      bootstrapping: true,
+      allClearAt: null,
+
+      running: false,
+      frameCounter: 0,
+      lastError: null,
+
+      features: [],
+      overlay: null,
+      settings: null,
+      riskArea: null,
+      riskScore: null,
+      riskTrend: null,
+      model: null,
+      compliance: null,
+      activeAlerts: [],
+      lastAlertCreatedId: null,
+      alertHistory: [],
+      timeline: [],
+      message: null,
+      lastAnalysisAt: null,
+      wsFrameCounter: 0,
+      fps: 0,
+      lastDetections: [],
+      lastPose: null,
+
+      riskEditorActive: false,
+      riskEditorPoints: [],
+      toggleRiskEditor: () => set((state) => ({ riskEditorActive: !state.riskEditorActive }), false, "toggleRiskEditor"),
+      clearRiskEditorPoints: () => set({ riskEditorPoints: [] }, false, "clearRiskEditorPoints"),
+      addRiskEditorPoint: (point) =>
+        set((state) => ({ riskEditorPoints: [...state.riskEditorPoints, point] }), false, "addRiskEditorPoint"),
+      resetRiskEditorFromServer: () =>
+        set(
+          (state) => ({ riskEditorPoints: (state.riskArea?.polygon || []).map((p) => ({ x: p.x, y: p.y })) }),
+          false,
+          "resetRiskEditorFromServer",
+        ),
+
+      setMode: (mode) =>
+        set(
+          (state) => {
+            try {
+              localStorage.setItem(MODE_STORAGE_KEY, mode);
+            } catch {
+              // localStorage indisponível (modo privado etc.) — só não persiste
+            }
+            // Trava de navegação do Operador: ele só tem a câmera do setor
+            // dele, então trocar pra Operador sempre pousa direto no kiosk
+            // daquela câmera, nunca no grid (ele não pode "ver as outras").
+            // Técnico/Supervisor voltam pro grid — não têm uma câmera "dona"
+            // fixa, então grid é o ponto de partida natural dos dois.
+            const nextScreen: CameraScreen = mode === "operator" ? "kiosk" : "grid";
+            const nextCamId = mode === "operator" ? state.operatorCam : state.camId;
+            // Som "ao vivo" segue o default/última preferência do perfil pra
+            // onde se está indo, não do perfil anterior.
+            return { mode, muted: state.mutedByProfile[mode], screen: nextScreen, camId: nextCamId };
+          },
+          false,
+          "setMode",
+        ),
+
+      // ---- multi-câmera REAL (Fase A, Passo 6) ----------------------------
+      cameras: [],
+      camerasLoading: true,
+      camId: null,
+      operatorCam: null,
+      screen: readStoredMode() === "operator" ? "kiosk" : "grid",
+      auditQueue: MOCK_AUDIT_QUEUE,
+      loadCameras: async () => {
+        try {
+          const res = await listCameras();
+          set(
+            (state) => {
+              const cameras = res.items;
+              const ids = cameras.map((c) => c.id);
+              // Se a câmera selecionada/simulada sumiu (ou nenhuma nunca foi
+              // escolhida ainda), cai pra primeira da lista — sem isso, o
+              // kiosk/foco ficam presos numa id que não existe mais.
+              const camId = state.camId !== null && ids.includes(state.camId) ? state.camId : (cameras[0]?.id ?? null);
+              const operatorCam = state.operatorCam !== null && ids.includes(state.operatorCam) ? state.operatorCam : (cameras[0]?.id ?? null);
+              return { cameras, camerasLoading: false, camId, operatorCam };
+            },
+            false,
+            "loadCameras",
+          );
+        } catch (error) {
+          console.error("[loadCameras] failed", error);
+          set({ camerasLoading: false }, false, "loadCameras:error");
+        }
+      },
+      setScreen: (screen) => set({ screen }, false, "setScreen"),
+      setCamId: (camId) => set({ camId }, false, "setCamId"),
+      setOperatorCam: (camId) =>
+        set(
+          (state) => ({
+            operatorCam: camId,
+            // Se o Operador já está olhando o kiosk, trocar o "setor
+            // simulado" precisa refletir na tela na hora — senão o
+            // seletor muda mas o vídeo continua mostrando a câmera antiga.
+            camId: state.mode === "operator" ? camId : state.camId,
+          }),
+          false,
+          "setOperatorCam",
+        ),
+      toggleCameraFeature: (camId, key) => {
+        const current = useDashboardStore.getState().cameras.find((c) => c.id === camId);
+        if (!current) return;
+        const nextValue = !current.features[key];
+        // Otimista: atualiza a UI na hora, sem esperar a resposta — reverte
+        // sozinho no próximo loadCameras() se a chamada falhar (o catch já
+        // loga o erro; não reverte manualmente pra não complicar o fluxo
+        // por um caso raro de falha de rede numa ação de toggle).
+        set(
+          (state) => ({
+            cameras: state.cameras.map((cam) => (cam.id === camId ? { ...cam, features: { ...cam.features, [key]: nextValue } } : cam)),
+          }),
+          false,
+          "toggleCameraFeature:optimistic",
+        );
+        apiUpdateCamera(camId, { features: { [key]: nextValue } })
+          .then((updated) =>
+            set(
+              (state) => ({ cameras: state.cameras.map((cam) => (cam.id === camId ? updated : cam)) }),
+              false,
+              "toggleCameraFeature:confirmed",
+            ),
+          )
+          .catch((error) => console.error("[toggleCameraFeature] failed", error));
+      },
+      reportFalsePositive: (camId, label) =>
+        set(
+          (state) => ({
+            auditQueue: [
+              { id: Date.now(), camera_id: camId, label, reported_by: `Operador (Cam ${camId})`, time: "agora", status: "pending" },
+              ...state.auditQueue,
+            ],
+          }),
+          false,
+          "reportFalsePositive",
+        ),
+      resolveAudit: (id, status) =>
+        set(
+          (state) => ({
+            auditQueue: state.auditQueue.map((item) => (item.id === id ? { ...item, status } : item)),
+          }),
+          false,
+          "resolveAudit",
+        ),
+      showMessage: (text, tone = "warning") => set({ message: { text, tone } }, false, "showMessage"),
+      hideMessage: () => set({ message: null }, false, "hideMessage"),
+
+      bootstrap: async () => {
+        try {
+          const [status, featuresRes, settingsRes, overlayRes, riskAreaRes, riskScoreRes, riskTrendRes, eventsRes, alertsRes] = await Promise.all([
+            getStatus(),
+            getFeatures(),
+            getSettings(),
+            getOverlay(),
+            getRiskArea(),
+            getRiskScore(),
+            getRiskTrend(),
+            listEvents({ limit: 80, eventType: "alert_resolved" }),
+            listAlerts({ limit: 50 }),
+          ]);
+          set(
+            {
+              running: status.running,
+              frameCounter: status.frame_counter,
+              lastError: status.last_error,
+              model: status.model,
+              activeAlerts: status.active_alerts,
+              features: featuresRes.features,
+              settings: settingsRes.settings,
+              overlay: overlayRes.overlay,
+              riskArea: riskAreaRes.risk_area,
+              riskScore: riskScoreRes,
+              riskTrend: riskTrendRes,
+              timeline: eventsRes.items,
+              alertHistory: alertsRes.items,
+              riskEditorPoints: (riskAreaRes.risk_area.polygon || []).map((p) => ({ x: p.x, y: p.y })),
+              bootstrapping: false,
+            },
+            false,
+            "bootstrap",
+          );
+        } catch (error) {
+          // Skeleton não pode ficar preso pra sempre se o bootstrap falhar —
+          // cai pros empty states de cada card, que já tratam dado ausente.
+          set({ bootstrapping: false }, false, "bootstrap:error");
+          throw error;
+        }
+      },
+
+      start: async () => {
+        const status = await startMonitor();
+        set({ running: status.running, frameCounter: status.frame_counter }, false, "start");
+      },
+      stop: async () => {
+        const status = await stopMonitor();
+        set({ running: status.running }, false, "stop");
+      },
+      updateFeatures: async (updates) => {
+        const res = await apiPatchFeatures(updates);
+        set({ features: res.features }, false, "updateFeatures");
+      },
+      updateOverlay: async (updates) => {
+        const res = await apiPatchOverlay(updates);
+        set({ overlay: res.overlay }, false, "updateOverlay");
+      },
+      updateSettings: async (updates) => {
+        const res = await apiPatchSettings(updates);
+        set({ settings: res.settings, message: { text: "Configurações runtime salvas.", tone: "ok" } }, false, "updateSettings");
+      },
+      updateRiskArea: async (payload) => {
+        try {
+          const res = await apiPatchRiskArea(payload);
+          set({ riskArea: res.risk_area, message: { text: "Área de risco atualizada no backend.", tone: "ok" } }, false, "updateRiskArea");
+        } catch (error) {
+          set({ message: { text: error instanceof Error ? error.message : "Falha ao salvar área de risco.", tone: "error" } }, false, "updateRiskArea:error");
+          throw error;
+        }
+      },
+      markFalsePositive: async (alertId, reason) => {
+        try {
+          const res = await apiMarkFalsePositive(alertId, reason);
+          resolveAlert(res.alert);
+          set({ message: { text: "Alerta marcado como falso positivo.", tone: "ok" } }, false, "markFalsePositive");
+        } catch (error) {
+          set({ message: { text: error instanceof Error ? error.message : "Falha ao marcar falso positivo.", tone: "error" } }, false, "markFalsePositive:error");
+        }
+      },
+    }),
+    { name: "visionepi-dashboard" },
+  ),
+);
+
+// "Voltou tudo certo" só conta como celebração se havia alerta ativo antes —
+// não no boot inicial (que já começa em zero). Watcher de módulo, não parte
+// de nenhum setter específico, porque activeAlerts muda em vários pontos
+// (bootstrap, ws:active_alerts, ws:analysis, resolveAlert, upsertActiveAlert).
+let hadActiveAlerts = false;
+useDashboardStore.subscribe((state) => {
+  const has = state.activeAlerts.length > 0;
+  if (has) {
+    hadActiveAlerts = true;
+    return;
+  }
+  if (hadActiveAlerts) {
+    hadActiveAlerts = false;
+    if (!state.muted) playAllClearChime();
+    useDashboardStore.setState({ allClearAt: Date.now() }, false, "allClear:pulse");
+  }
+});
+
+/** Shared by the alert_resolved socket handler and the false-positive REST action. */
+function resolveAlert(alert: Alert) {
+  useDashboardStore.setState(
+    (state) => ({
+      activeAlerts: state.activeAlerts.filter((item) => item.id !== alert.id),
+      alertHistory: [alert, ...state.alertHistory.filter((item) => item.id !== alert.id)].slice(0, MAX_HISTORY),
+    }),
+    false,
+    "resolveAlert",
+  );
+}
+
+function upsertActiveAlert(alert: Alert) {
+  if (alert.status === "resolved") return;
+  useDashboardStore.setState(
+    (state) => ({
+      activeAlerts: [...state.activeAlerts.filter((item) => item.id !== alert.id), alert],
+    }),
+    false,
+    "upsertActiveAlert",
+  );
+}
+
+/**
+ * Wires every Socket.IO event the backend emits to a store update.
+ * Call once at app root (see main.tsx). Logs each event so the checkpoint
+ * ("quero ver os eventos chegando") is visible without needing the Redux
+ * DevTools extension installed.
+ */
+export function subscribeToServerEvents(): () => void {
+  const set = useDashboardStore.setState;
+  // Track exact handler references: socket.off(event) with no handler wipes
+  // every listener for that event, which breaks under React 18 StrictMode's
+  // dev-only double-invoke (mount -> cleanup -> mount) — the first mount's
+  // cleanup would delete the second mount's listeners too.
+  const teardown: Array<() => void> = [];
+
+  function on<K extends ServerEventName>(event: K, handler: (payload: ServerEvents[K]) => void) {
+    const wrapped = (payload: ServerEvents[K]) => {
+      console.log(`[ws] ${event}`, payload);
+      handler(payload);
+    };
+    // TS can't prove `wrapped`'s type lines up with the overloaded, K-indexed
+    // `Socket#on` signature when K is itself generic (a known TS limitation
+    // with higher-order generics against overloads) — every call site below
+    // is a concrete, correctly-typed K, so this cast is safe.
+    (socket.on as (event: K, handler: (payload: ServerEvents[K]) => void) => void)(event, wrapped);
+    teardown.push(() => (socket.off as (event: K, handler: (payload: ServerEvents[K]) => void) => void)(event, wrapped));
+  }
+
+  const onConnect = () => {
+    console.log("[ws] connect");
+    set({ connected: true }, false, "ws:connect");
+  };
+  const onDisconnect = () => {
+    console.log("[ws] disconnect");
+    set({ connected: false }, false, "ws:disconnect");
+  };
+  socket.on("connect", onConnect);
+  socket.on("disconnect", onDisconnect);
+  teardown.push(() => socket.off("connect", onConnect), () => socket.off("disconnect", onDisconnect));
+
+  on("monitor_status", (status) =>
+    set(
+      {
+        running: status.running,
+        frameCounter: status.frame_counter,
+        lastError: status.last_error,
+        model: status.model,
+        activeAlerts: status.active_alerts,
+        overlay: status.overlay,
+        settings: status.settings,
+        riskArea: status.risk_area,
+      },
+      false,
+      "ws:monitor_status",
+    ),
+  );
+  on("features_updated", (payload) => set({ features: payload.features }, false, "ws:features_updated"));
+  on("model_diagnostics", (model) => {
+    set({ model }, false, "ws:model_diagnostics");
+    if (model.warning) useDashboardStore.getState().showMessage(model.warning, model.error ? "error" : "warning");
+    else useDashboardStore.getState().hideMessage();
+  });
+  on("settings_updated", (settings) => set({ settings }, false, "ws:settings_updated"));
+  on("overlay_updated", (overlay) => set({ overlay }, false, "ws:overlay_updated"));
+  on("risk_area_updated", (riskArea) => set({ riskArea }, false, "ws:risk_area_updated"));
+  on("risk_score", (riskScore) => set({ riskScore }, false, "ws:risk_score"));
+  on("compliance_state", (compliance) => set({ compliance }, false, "ws:compliance_state"));
+  on("active_alerts", (payload) => set({ activeAlerts: payload.items }, false, "ws:active_alerts"));
+  on("analysis", (payload) =>
+    set(
+      (state) => {
+        const now = Date.now();
+        if (state.lastAnalysisAt) {
+          const delta = Math.max(1, now - state.lastAnalysisAt);
+          fpsSamples.push(1000 / delta);
+          if (fpsSamples.length > FPS_SAMPLE_WINDOW) fpsSamples.shift();
+        }
+        const fps = fpsSamples.length ? fpsSamples.reduce((a, b) => a + b, 0) / fpsSamples.length : state.fps;
+        return {
+          compliance: payload.compliance,
+          model: payload.model,
+          activeAlerts: payload.alerts,
+          lastAnalysisAt: now,
+          wsFrameCounter: state.wsFrameCounter + 1,
+          fps,
+          lastDetections: payload.detections,
+          lastPose: payload.pose,
+        };
+      },
+      false,
+      "ws:analysis",
+    ),
+  );
+  on("timeline_event", (event) =>
+    set((state) => ({ timeline: [event, ...state.timeline].slice(0, MAX_TIMELINE) }), false, "ws:timeline_event"),
+  );
+  on("alert_created", (alert) => {
+    upsertActiveAlert(alert);
+    set({ lastAlertCreatedId: alert.id }, false, "ws:alert_created:lastId");
+    if (!useDashboardStore.getState().muted && SEVERITIES_WITH_CHIME.has(alert.severity)) playAlertChime();
+  });
+  on("alert", upsertActiveAlert); // legacy alias, same payload as alert_created
+  on("alert_updated", upsertActiveAlert);
+  on("alert_resolved", resolveAlert);
+
+  if (!socket.connected) socket.connect();
+
+  // Sparkline não precisa da cadência do socket (buckets são de 1h) — um
+  // refresh a cada 5min é mais que suficiente e evita bater a rota extra
+  // toda vez que risk_score chega via WS.
+  const trendInterval = setInterval(() => {
+    getRiskTrend()
+      .then((riskTrend) => set({ riskTrend }, false, "trend:refresh"))
+      .catch((err) => console.error("[risk-trend] refresh failed", err));
+  }, 5 * 60 * 1000);
+  teardown.push(() => clearInterval(trendInterval));
+
+  return () => teardown.forEach((fn) => fn());
+}
